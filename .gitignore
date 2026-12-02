@@ -1,0 +1,13 @@
+# 凭据与设备密钥（含 token，禁止入库）
+office_devices.json
+.mijia/
+
+# 运行产物 / 缓存
+__pycache__/
+*.pyc
+pot_state.json
+.workbuddy/
+
+# 临时探测输出
+st.json
+state_check.json
