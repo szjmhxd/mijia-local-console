@@ -134,7 +134,7 @@ class MiioLocal:
             payload["params"] = params
         packet = self._build(payload)
         last_exc: Exception | None = None
-        for _ in range(retries + 1):
+        for attempt in range(retries + 1):
             sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             sock.settimeout(self.timeout)
             try:
@@ -143,7 +143,16 @@ class MiioLocal:
                 resp = self._decode(data)
             except socket.timeout:
                 last_exc = MiioError("设备无响应（IP=%s）" % self.ip)
+                # 设备重启会重置握手 ts，旧会话的包会被静默丢弃。
+                # 超时后作废会话，下次重试重新握手拿新 ts。
+                self._device_id = None
                 time.sleep(0.2)
+                if attempt < retries:
+                    self._handshake()
+                    payload = {"id": self._next_id(), "method": method}
+                    if params is not None:
+                        payload["params"] = params
+                    packet = self._build(payload)
                 continue
             except OSError as exc:
                 last_exc = MiioError("网络错误: %s" % exc)

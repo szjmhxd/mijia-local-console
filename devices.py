@@ -106,6 +106,9 @@ class Device:
     def _mark_local_down(self, reason: str) -> None:
         self._local_down_until = time.time() + LOCAL_COOLDOWN
         self._last_error = reason
+        # 销毁坏连接：设备重启会重置握手 ts，缓存的旧会话包会被静默丢弃，
+        # 只设冷却时间戳会让 60 秒后的重试继续用同一个坏连接，永远恢复不了。
+        self._local = None
         # DHCP 换 IP 是本地通道失效的头号原因，失败后立刻尝试从云端刷新地址
         if self._registry is not None:
             self._registry.refresh_ip(self)
@@ -297,13 +300,17 @@ class Device:
 
         def _validate() -> str:
             try:
-                if kw_temp is not None and not (cookdata.KW_TEMP_MIN <= int(kw_temp) <= cookdata.KW_TEMP_MAX):
-                    raise cookdata.CookDataError("保温温度需在 %d..%d°C"
-                                                 % (cookdata.KW_TEMP_MIN, cookdata.KW_TEMP_MAX))
-                if kw_time is not None and not (0 <= int(kw_time) <= cookdata.KW_TIME_MAX):
-                    raise cookdata.CookDataError("保温时长需在 0..%d 分钟" % cookdata.KW_TIME_MAX)
-            except (cookdata.CookDataError, TypeError, ValueError) as exc:
-                return str(exc)
+                if kw_temp is not None:
+                    t = int(kw_temp)
+                    if not (cookdata.KW_TEMP_MIN <= t <= cookdata.KW_TEMP_MAX):
+                        return "保温温度需在 %d..%d°C" % (cookdata.KW_TEMP_MIN,
+                                                        cookdata.KW_TEMP_MAX)
+                if kw_time is not None:
+                    w = int(kw_time)
+                    if not (0 <= w <= cookdata.KW_TIME_MAX):
+                        return "保温时长需在 0..%d 分钟" % cookdata.KW_TIME_MAX
+            except (TypeError, ValueError):
+                return "保温温度 / 保温时长必须是数字"
             return ""
 
         err = _validate()

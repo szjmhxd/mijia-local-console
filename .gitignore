@@ -15,7 +15,7 @@ sniff_log.jsonl
 _selftest.pcap
 _app_cap.pcap
 _st7790.json
-_srv77*.log
+_srv*.log
 _ui.txt
 _ui.xml
 _screen1.png
