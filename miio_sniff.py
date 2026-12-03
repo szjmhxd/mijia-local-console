@@ -165,6 +165,10 @@ def extract_udp(linktype: int, frame: bytes):
         if len(frame) < 16 or struct.unpack("!H", frame[14:16])[0] != 0x0800:
             return None
         ip = frame[16:]
+    elif linktype == 276:                              # Linux SLL2（tcpdump -i any）
+        if len(frame) < 20 or struct.unpack("!H", frame[0:2])[0] != 0x0800:
+            return None
+        ip = frame[20:]
     else:
         return None
 

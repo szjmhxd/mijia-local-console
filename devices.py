@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from cloud import Cloud, CloudError
-from miio_local import MiioError, MiioLocal
+from miio_local import MiioError, MiioLocal, MiioRejected
 
 BASE = Path(__file__).resolve().parent
 CONFIG = BASE / "office_devices.json"
@@ -104,7 +104,8 @@ class Device:
     # ---------- 读 ----------
 
     READ_PAIRS = {
-        "pot": [(2, 1), (2, 2), (2, 3), (2, 4), (5, 4), (5, 6), (5, 7), (5, 8), (5, 10), (5, 24)],
+        "pot": [(2, 1), (2, 2), (2, 3), (2, 4), (5, 1), (5, 2),
+                (5, 4), (5, 6), (5, 7), (5, 8), (5, 10), (5, 24)],
         "plug": [(2, 1), (2, 3), (11, 1), (11, 2), (12, 1), (12, 2)],
         "humid": [(2, 1), (2, 5), (2, 6), (2, 7), (2, 8), (3, 1), (3, 7)],
         "th": [(3, 1001), (3, 1008), (2, 1003)],
@@ -124,6 +125,10 @@ class Device:
                     if r.get("code") == 0:
                         values[(r["siid"], r["piid"])] = r.get("value")
                 self._last_channel = "local"
+            except MiioRejected as exc:
+                # 设备业务层拒绝：本地链路没问题，不冷却、不刷 IP，直接走云端兜底
+                self._last_error = str(exc)
+                values = {}
             except (MiioError, KeyError) as exc:
                 self._mark_local_down(str(exc))
                 values = {}
@@ -171,8 +176,12 @@ class Device:
                 "ctrl_temp": v.get((5, 7)),
                 "auto_keepwarm": v.get((5, 8)),
                 "power": v.get((5, 10)),
-                # 保温参数在 spec 里是 read/notify，云端明确返回「Property不可写」
-                "kw_writable": False,
+                # 当前装载的菜单与总时长：写保温参数时用来选 cook-data 基底
+                "menu_id": v.get((5, 1)),
+                "cook_total": v.get((5, 2)),
+                # 保温参数在 spec 里是 read/notify，云端明确返回「Property不可写」；
+                # 但可随 cook-data 经 set-menu 装载写入（见 cookdata.py）
+                "kw_writable": True,
             }
         if self.kind == "plug":
             return {
@@ -210,6 +219,11 @@ class Device:
                 self._cache = None
                 ok = all(r.get("code") == 0 for r in ret)
                 return {"ok": ok, "channel": "local", "raw": ret}
+            except MiioRejected as exc:
+                # 设备明确拒绝（如状态门控 / 属性不可写）：本地没坏，别冷却也别回落
+                self._cache = None
+                return {"ok": False, "channel": "local", "code": exc.code,
+                        "error": str(exc)}
             except MiioError as exc:
                 self._mark_local_down(str(exc))
         try:
@@ -225,6 +239,11 @@ class Device:
                 ret = self._local_client().action(siid, aiid, args)
                 self._cache = None
                 return {"ok": True, "channel": "local", "raw": ret}
+            except MiioRejected as exc:
+                # 例如保温/烹饪进行中 set-menu 回 -9998：设备状态门控，不是链路故障
+                self._cache = None
+                return {"ok": False, "channel": "local", "code": exc.code,
+                        "error": str(exc)}
             except MiioError as exc:
                 self._mark_local_down(str(exc))
         try:
@@ -243,6 +262,83 @@ class Device:
 
     def pot_cancel(self) -> dict:
         return self.action(2, 2)
+
+    def pot_set_kw(self, kw_temp: int | None = None, kw_time: int | None = None,
+                   auto: bool | None = None, menu_id: int | None = None) -> dict:
+        """写保温参数（保温温度 / 保温时长 / 烹饪后自动保温）。
+
+        这三项在 spec 里是 read/notify：云端 set 返回「Property不可写」，
+        本地 set_props 是假成功（返回 0 但读回不变）。
+        真正的写入路径是米家 App 的做法 —— 把参数编进 cook-data，
+        经 set-menu(siid5 aiid3, piid26) `info_<300hex>,bell_00` 静默装载，
+        设备解析后写进可读字段。bell_00 = 不响铃、不启动烹饪。
+
+        设备运行中（加热/保温/预约）固件会拒 set-menu（-9998 状态门控），
+        这里先读状态给出明确报错，避免用户以为写进去了。
+        """
+        import cookdata
+
+        if kw_temp is None and kw_time is None and auto is None:
+            return {"ok": False, "error": "没有要写入的参数"}
+
+        # 先做参数校验（纯本地，不碰设备）：范围错要立刻报，别被设备状态盖住
+        bases = cookdata.load_bases()
+
+        def _validate() -> str:
+            try:
+                if kw_temp is not None and not (cookdata.KW_TEMP_MIN <= int(kw_temp) <= cookdata.KW_TEMP_MAX):
+                    raise cookdata.CookDataError("保温温度需在 %d..%d°C"
+                                                 % (cookdata.KW_TEMP_MIN, cookdata.KW_TEMP_MAX))
+                if kw_time is not None and not (0 <= int(kw_time) <= cookdata.KW_TIME_MAX):
+                    raise cookdata.CookDataError("保温时长需在 0..%d 分钟" % cookdata.KW_TIME_MAX)
+            except (cookdata.CookDataError, TypeError, ValueError) as exc:
+                return str(exc)
+            return ""
+
+        err = _validate()
+        if err:
+            return {"ok": False, "error": err}
+
+        st = self.read(force=True)
+        if st.get("running"):
+            return {"ok": False, "error": "设备正在%s，需先结束再改保温参数"
+                    % st.get("status_text", "运行")}
+
+        # 基底优先用设备当前装载的菜单，其次调用方指定，最后回退保温菜单
+        cur = st.get("menu_id")
+        target = menu_id if menu_id in bases else (
+            cur if cur in bases else (6 if 6 in bases else next(iter(bases), None)))
+        if target is None:
+            return {"ok": False, "error": "没有可用的 cook-data 基底菜谱"}
+
+        try:
+            payload = cookdata.build(target, kw_temp=kw_temp, kw_time=kw_time, auto=auto)
+        except cookdata.CookDataError as exc:
+            return {"ok": False, "error": str(exc)}
+
+        ret = self.action(5, 3, [{"piid": 26, "value": "info_%s,bell_00" % payload}])
+        if not ret.get("ok"):
+            return {"ok": False, "channel": ret.get("channel"),
+                    "code": ret.get("code"),
+                    "error": ret.get("error") or "set-menu 被设备拒绝"}
+
+        # 回读校验：确认设备真的解析进了可读字段
+        time.sleep(0.3)
+        after = self.read(force=True)
+        want = {"kw_temp": kw_temp, "kw_time": kw_time, "auto_keepwarm": auto}
+        got = {k: after.get(k) for k in want}
+        mismatch = {k: (want[k], got[k]) for k in want
+                    if want[k] is not None and got[k] != want[k]}
+        return {
+            "ok": not mismatch,
+            "channel": ret.get("channel"),
+            "menu_id": target,
+            "menu_name": bases[target].get("name"),
+            "sent": {k: v for k, v in want.items() if v is not None},
+            "readback": got,
+            "mismatch": mismatch or None,
+            "error": ("回读不一致: %s" % mismatch) if mismatch else "",
+        }
 
 
 class Registry:

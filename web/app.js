@@ -20,6 +20,7 @@ const S = {
   famOpen: false,      // 家庭切换面板
   homeId: DEVICE_HOME,
   homeName: DEFAULT_HOME_NAME,
+  kwEdit: null,         // 保温参数编辑缓冲 {did,temp,time,auto,dirty,saving}
 };
 
 const $ = (s) => document.querySelector(s);
@@ -353,6 +354,66 @@ function renderPot() {
   </div>`;
 }
 
+/* ---------------- 保温参数编辑（cook-data 写入） ----------------
+   保温温度 / 保温时长 / 烹饪后自动保温 在 spec 里是 read/notify，
+   云端写直接报「Property不可写」。真正路径是米家 App 的做法：
+   把参数编进 cook-data，经 set-menu 静默装载（cookdata.py）。
+   这里维护一个编辑缓冲：未保存时跟随轮询值，已修改时保留用户输入。 */
+function kwEdit(did, s) {
+  if (!S.kwEdit || S.kwEdit.did !== did) {
+    S.kwEdit = { did, temp: 50, time: 120, auto: false, dirty: false, saving: false };
+  }
+  const e = S.kwEdit;
+  if (!e.dirty && !e.saving) {
+    if (s.kw_temp != null) e.temp = s.kw_temp;
+    if (s.kw_time != null) e.time = s.kw_time;
+    if (s.auto_keepwarm != null) e.auto = !!s.auto_keepwarm;
+  }
+  return e;
+}
+
+function kwPanelHtml(s, cooking) {
+  const e = kwEdit(potDev().did, s);
+  const dis = cooking ? "disabled" : "";
+  const gate = cooking
+    ? `设备正在<b>${s.status_text || "运行"}</b>，固件拒绝装载 cook-data（-9998 状态门控）。结束烹饪后即可写入。`
+    : `这三项在 spec 里是 <b>read/notify</b>，云端写返回「Property不可写」、本地 set_props 是假成功。
+       这里改用米家 App 的路径：参数编进 cook-data，经 <code>set-menu</code> 静默装载，不响铃、不启动烹饪。`;
+
+  return `
+        <div class="row kw-row">
+          <div class="rl"><div class="a">保温温度</div><div class="b">范围 45–85°C</div></div>
+          <div class="stepper">
+            <button class="stp" data-kw="temp" data-d="-1" ${dis}>−</button>
+            <span class="stv">${e.temp}<small>°C</small></span>
+            <button class="stp" data-kw="temp" data-d="1" ${dis}>+</button>
+          </div>
+        </div>
+
+        <div class="row kw-row">
+          <div class="rl"><div class="a">保温时长</div><div class="b">0–12 小时，步进 30 分钟</div></div>
+          <div class="stepper">
+            <button class="stp" data-kw="time" data-d="-30" ${dis}>−</button>
+            <span class="stv">${fmtDur(e.time)}</span>
+            <button class="stp" data-kw="time" data-d="30" ${dis}>+</button>
+          </div>
+        </div>
+
+        <div class="row kw-row" data-kw="auto" ${dis}>
+          <div class="rl"><div class="a">烹饪后自动保温</div><div class="b">点此切换</div></div>
+          <div class="rv">${e.auto ? "开" : "关"}${I.chev}</div>
+        </div>
+
+        <div class="kw-actions">
+          <button class="btn primary" data-act="kw-save"
+            ${(!e.dirty || e.saving || cooking) ? "disabled" : ""}>
+            ${e.saving ? "写入中…" : (e.dirty ? "应用参数" : "参数未修改")}
+          </button>
+        </div>
+
+        <div class="ro-note">${gate}</div>`;
+}
+
 /* ---------------- 煮茶 ---------------- */
 function renderTea() {
   const d = potDev();
@@ -385,29 +446,7 @@ function renderTea() {
       <div class="meta-line">当前烹饪位置：天津市</div>
 
       <div class="panel">
-        <div class="row disabled" title="设备固件未开放该属性写入">
-          <div class="rl">
-            <div class="a">烹饪后自动保温</div>
-            <div class="b">当前：${s.auto_keepwarm ? "已开启" : "已关闭"}</div>
-          </div>
-          <div class="rv">${s.auto_keepwarm ? "开" : "关"}</div>
-        </div>
-
-        <div class="row disabled" title="设备固件未开放该属性写入">
-          <div class="rl"><div class="a">保温温度</div><div class="b">范围 40–90°C</div></div>
-          <div class="rv">${temp}°C</div>
-        </div>
-
-        <div class="row static">
-          <div class="rl"><div class="a">保温时长</div><div class="b">设备侧配置，此处仅显示</div></div>
-          <div class="rv">${s.kw_time ? fmtDur(s.kw_time) : "—"}</div>
-        </div>
-
-        <div class="ro-note">
-          这三项在本机 spec 里标记为 <b>read/notify</b>，云端写入直接返回
-          <b>「Property不可写」</b>。米家 App 能改是因为参数随 <code>cooking-start</code>
-          的 cook-data 打包下发，不是单独写属性。当前版本只读展示，避免假成功。
-        </div>
+        ${kwPanelHtml(s, cooking)}
       </div>
     </div>
 
@@ -447,14 +486,7 @@ function renderWarm() {
       </div>
 
       <div class="panel">
-        <div class="row disabled">
-          <div class="rl"><div class="a">保温温度</div><div class="b">范围 40–90°C，设备侧只读</div></div>
-          <div class="rv">${temp}°C</div>
-        </div>
-        <div class="row static">
-          <div class="rl"><div class="a">保温时长</div><div class="b">由壶身按键设定</div></div>
-          <div class="rv">${s.kw_time ? fmtDur(s.kw_time) : "—"}</div>
-        </div>
+        ${kwPanelHtml(s, cooking)}
         <div class="row static">
           <div class="rl"><div class="a">当前水温</div></div>
           <div class="rv">${s.temp ?? "--"}°C</div>
@@ -463,8 +495,6 @@ function renderWarm() {
           <div class="rl"><div class="a">火力档位</div></div>
           <div class="rv">${s.power ?? "--"} 档</div>
         </div>
-
-        <div class="ro-note">保温温度 / 保温时长在 spec 中为只读，写入会被设备拒绝，故仅展示。</div>
       </div>
     </div>
 
@@ -779,6 +809,60 @@ function bind() {
         toast(st ? "启动失败：设备未进入烹饪" : "启动失败：查询超时");
       }
       S.busy = false; render();
+    };
+  }
+
+  /* 保温参数：步进按钮 + 自动保温开关（只改编辑缓冲，点「应用参数」才下发） */
+  document.querySelectorAll("[data-kw]").forEach((b) => {
+    b.onclick = (e) => {
+      e.stopPropagation();
+      const d = potDev();
+      const ed = kwEdit(d.did, stateOf(d.did));
+      const k = b.dataset.kw;
+      if (k === "auto") {
+        ed.auto = !ed.auto;
+      } else if (k === "temp") {
+        ed.temp = Math.min(85, Math.max(45, ed.temp + Number(b.dataset.d)));
+      } else if (k === "time") {
+        ed.time = Math.min(720, Math.max(0, ed.time + Number(b.dataset.d)));
+      }
+      ed.dirty = true;
+      render();
+    };
+  });
+
+  /* 应用参数：POST set_kw -> 服务端经 set-menu 装载 cook-data 并回读校验 */
+  const kwSave = document.querySelector('[data-act="kw-save"]');
+  if (kwSave) {
+    kwSave.onclick = async (e) => {
+      e.stopPropagation();
+      const d = potDev();
+      const ed = kwEdit(d.did, stateOf(d.did));
+      if (!ed.dirty || ed.saving) return;
+      ed.saving = true; S.busy = true; render();
+      try {
+        const r = await api(`/api/device/${encodeURIComponent(d.did)}/pot`, {
+          method: "POST",
+          body: JSON.stringify({ op: "set_kw", kw_temp: ed.temp, kw_time: ed.time, auto: ed.auto }),
+        });
+        if (r && r.ok) {
+          ed.dirty = false;
+          // 服务端已回读校验，把新值同步进本地状态
+          const st = await queryPot(d.did);
+          if (st) S.data[d.did] = st;
+          else {
+            S.data[d.did] = Object.assign({}, stateOf(d.did), {
+              kw_temp: ed.temp, kw_time: ed.time, auto_keepwarm: ed.auto,
+            });
+          }
+          toast(`已写入（${r.menu_name || "菜谱" + r.menu_id}）：${ed.temp}°C · ${fmtDur(ed.time)} · 自动保温${ed.auto ? "开" : "关"}`);
+        } else {
+          toast("写入失败：" + ((r && r.error) || "未知错误"));
+        }
+      } catch (err) {
+        toast("写入失败：" + err.message);
+      }
+      ed.saving = false; S.busy = false; render();
     };
   }
 }

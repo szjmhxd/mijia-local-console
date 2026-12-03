@@ -37,6 +37,19 @@ class MiioError(RuntimeError):
     """本地 miIO 通信失败。"""
 
 
+class MiioRejected(MiioError):
+    """设备受理了请求但业务上拒绝（error.code != 0）。
+
+    和传输故障分开：设备返回 -9998 之类的状态门控拒绝时，
+    本地通道其实好好的，不该被 mark_down、也不该回落云端重试。
+    """
+
+    def __init__(self, code: Any, message: Any):
+        super().__init__("设备返回错误 code=%s message=%s" % (code, message))
+        self.code = code
+        self.message = message
+
+
 class MiioLocal:
     """单个设备的本地 miIO 连接。首次请求自动握手，之后复用 device_id / ts。"""
 
@@ -132,7 +145,7 @@ class MiioLocal:
                 sock.close()
             if "error" in resp:
                 err = resp["error"]
-                raise MiioError("设备返回错误 code=%s message=%s" % (err.get("code"), err.get("message")))
+                raise MiioRejected(err.get("code"), err.get("message"))
             return resp.get("result", resp)
         raise last_exc  # type: ignore[misc]
 

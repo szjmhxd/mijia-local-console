@@ -13,3 +13,16 @@ st.json
 state_check.json
 sniff_log.jsonl
 _selftest.pcap
+_app_cap.pcap
+_st7790.json
+_srv77*.log
+_ui.txt
+_ui.xml
+_screen1.png
+_vtest.py
+parse_ui.py
+_pdm/
+# 小米插件 RN bundle（第三方专有代码，仅本地逆向用）
+_pot_main.bundle
+# 云端接口原始响应（cookdata_base.json 已提取需要的字段）
+_eco_index.json

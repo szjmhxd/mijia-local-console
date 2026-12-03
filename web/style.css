@@ -291,6 +291,35 @@ button { font-family: inherit; }
 .row.disabled { opacity: .55; cursor: not-allowed; }
 .row.disabled .rv svg { display: none; }
 
+/* ============ 保温参数编辑（cook-data 写入） ============ */
+.row.kw-row { cursor: default; }
+.row.kw-row[data-kw] { cursor: pointer; }
+.row.kw-row[data-kw]:active { background: #f7f8fa; }
+.row.kw-row[disabled] { opacity: .55; cursor: not-allowed; }
+
+.stepper { display: flex; align-items: center; gap: 4px; flex: 0 0 auto; }
+.stepper .stp {
+  width: 30px; height: 30px; border-radius: 9px; border: 1px solid var(--line);
+  background: #f7f8fa; color: #1c1c1e; font-size: 17px; line-height: 1;
+  cursor: pointer; padding: 0; -webkit-appearance: none; appearance: none;
+}
+.stepper .stp:active { background: #eceff3; }
+.stepper .stp:disabled { opacity: .4; cursor: not-allowed; }
+.stepper .stv {
+  min-width: 74px; text-align: center; font-size: 14.5px; color: #1c1c1e;
+  font-variant-numeric: tabular-nums;
+}
+.stepper .stv small { font-size: 11.5px; color: var(--ink3); margin-left: 1px; }
+
+.kw-actions { padding: 13px 2px 3px; }
+.kw-actions .btn {
+  width: 100%; padding: 13px 16px; border: 0; border-radius: 13px;
+  background: var(--teal); color: #fff; font-size: 15.5px; font-weight: 500;
+  cursor: pointer; -webkit-appearance: none; appearance: none;
+}
+.kw-actions .btn:active { transform: scale(.99); }
+.kw-actions .btn:disabled { opacity: .45; cursor: not-allowed; }
+
 /* ============ 更多菜单 ============ */
 .sheet-mask {
   position: fixed; inset: 0; background: rgba(0,0,0,.42); z-index: 60;

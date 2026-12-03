@@ -60,16 +60,42 @@ def api_health():
 
 @app.get("/api/version")
 def api_version():
-    """页面底部版本序列号：git 短提交号，用于确认前端已刷新。"""
+    """页面底部版本序列号：git 短提交号，用于确认前端已刷新。
+
+    主路径直接读 .git（HEAD -> ref -> 对象无关的 ref 文件 / packed-refs），
+    不依赖子进程 —— 部分托管环境下 spawn git 会失败，此前只能返回 "dev"。
+    """
     try:
-        out = subprocess.check_output(
-            ["git", "rev-parse", "--short", "HEAD"],
-            cwd=str(BASE), stderr=subprocess.DEVNULL, text=True,
-        ).strip()
+        gitdir = BASE / ".git"
+        head = (gitdir / "HEAD").read_text(encoding="utf-8", errors="replace").strip()
+        if head.startswith("ref:"):
+            ref = head[4:].strip()
+            sha = ""
+            ref_file = gitdir / ref
+            if ref_file.exists():
+                sha = ref_file.read_text(encoding="utf-8", errors="replace").strip()
+            else:
+                packed = gitdir / "packed-refs"
+                if packed.exists():
+                    for line in packed.read_text(encoding="utf-8",
+                                                 errors="replace").splitlines():
+                        if line.startswith("#") or line.startswith("^"):
+                            continue
+                        parts = line.split()
+                        if len(parts) == 2 and parts[1] == ref:
+                            sha = parts[0]
+                            break
+        else:
+            sha = head
+        if not sha:
+            raise ValueError("无法解析 HEAD")
+        out = sha[:7]
+        # 脏工作区标记：能跑 git 就标，跑不动就省略（不影响主功能）
         try:
             dirty = subprocess.check_output(
                 ["git", "status", "--porcelain"],
                 cwd=str(BASE), stderr=subprocess.DEVNULL, text=True,
+                timeout=3,
             ).strip()
             if dirty:
                 out += "+dirty"
@@ -182,7 +208,9 @@ def api_action(did: str, body: dict[str, Any] = Body(...)):
 
 @app.post("/api/device/{did}/pot")
 def api_pot(did: str, body: dict[str, Any] = Body(...)):
-    """body: {"op":"start","mode":4} 或 {"op":"cancel"}"""
+    """body: {"op":"start","mode":4} / {"op":"cancel"}
+             / {"op":"set_kw","kw_temp":50,"kw_time":120,"auto":true}
+    """
     dev = _dev(did)
     if dev.kind != "pot":
         raise HTTPException(400, "不是养生壶设备")
@@ -191,6 +219,13 @@ def api_pot(did: str, body: dict[str, Any] = Body(...)):
         return dev.pot_start(int(body.get("mode", 4)))
     if op == "cancel":
         return dev.pot_cancel()
+    if op == "set_kw":
+        return dev.pot_set_kw(
+            kw_temp=body.get("kw_temp"),
+            kw_time=body.get("kw_time"),
+            auto=body.get("auto"),
+            menu_id=body.get("menu_id"),
+        )
     raise HTTPException(400, "未知操作: %s" % op)
 
 
