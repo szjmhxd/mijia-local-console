@@ -73,19 +73,27 @@ class MiioLocal:
     def _handshake(self) -> None:
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         sock.settimeout(self.timeout)
+        last_err: Exception | None = None
         try:
             for _ in range(3):
-                sock.sendto(HELLO, (self.ip, PORT))
                 try:
+                    sock.sendto(HELLO, (self.ip, PORT))
                     data, _addr = sock.recvfrom(1024)
                 except socket.timeout:
+                    continue
+                except OSError as exc:
+                    # Windows 上设备重启/端口被清时会抛 ConnectionResetError，
+                    # 它是 OSError 子类；不吞掉会直接打成 HTTP 500。
+                    last_err = exc
+                    time.sleep(0.2)
                     continue
                 if len(data) < 32 or data[:2] != b"\x21\x31":
                     raise MiioError("握手回包异常: %s" % data[:16].hex())
                 self._device_id = data[8:12]
                 self._ts = int.from_bytes(data[12:16], "big")
                 return
-            raise MiioError("握手无响应（IP=%s，设备离线 / 非米家设备 / UDP 54321 被拦）" % self.ip)
+            raise MiioError("握手无响应（IP=%s，设备离线 / 非米家设备 / UDP 54321 被拦）: %s"
+                            % (self.ip, last_err or "超时"))
         finally:
             sock.close()
 

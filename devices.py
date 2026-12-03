@@ -25,6 +25,10 @@ LOCAL_COOLDOWN = 60.0      # 本地失败后的冷却秒数
 LOCAL_TTL = 1.5            # 本地状态缓存秒数
 CLOUD_TTL = 20.0           # 云端状态缓存秒数（BLE 设备刷新慢）
 IP_REFRESH_MIN = 120.0     # IP 最短刷新间隔（秒），防止每次失败都打一次云端列表
+SET_MENU_MIN_GAP = 20.0    # set-menu 最短间隔（秒）：实测 6 秒间隔连发 8 次即把固件 action 打挂
+SET_MENU_WINDOW = 600.0    # 限流统计窗口（秒）
+SET_MENU_MAX_IN_WINDOW = 4 # 窗口内最多 set-menu 次数
+SET_MENU_DEAD_TIME = 600.0 # 一旦 action 超时，判定固件已挂，冷却期内拒绝再写
 
 POT_STATUS = {
     1: "空闲", 2: "加热中", 3: "预约中", 4: "保温中",
@@ -82,6 +86,11 @@ class Device:
         self._cache_at = 0.0
         self._last_channel = "-"
         self._last_error = ""
+        self._last_set_menu = 0.0
+        self._set_menu_log: list[float] = []     # 近期 set-menu 时间戳（限流窗口）
+        self._set_menu_dead_until = 0.0          # 固件 action 卡死判定的冷却截止
+        self._kw_time_true: int | None = None    # auto 开启时回读到的真实保温时长（关闭时字段别名）
+        self._last_local_ok = 0.0                # 最近一次本地读成功的时间戳
 
     # ---------- 通道选择 ----------
 
@@ -124,6 +133,8 @@ class Device:
                 for r in self._local_client().get_props(pairs):
                     if r.get("code") == 0:
                         values[(r["siid"], r["piid"])] = r.get("value")
+                if values:
+                    self._last_local_ok = time.time()
                 self._last_channel = "local"
             except MiioRejected as exc:
                 # 设备业务层拒绝：本地链路没问题，不冷却、不刷 IP，直接走云端兜底
@@ -299,6 +310,22 @@ class Device:
         if err:
             return {"ok": False, "error": err}
 
+        # 固件保护：实测连发十几次 set-menu 后，固件 action 处理会整个卡死
+        # （get_props 正常、所有 action 8s 超时），只能断电恢复。
+        # 一旦出现「本地可用但 action 超时回落云端」，判定固件已挂，冷却期内拒绝再写。
+        now = time.time()
+        if now < self._set_menu_dead_until:
+            left = int(self._set_menu_dead_until - now)
+            return {"ok": False, "error":
+                    "设备本地控制无响应（疑似固件卡死），%d 秒内暂停写入；"
+                    "持续无响应请断电重启水壶" % left}
+        self._set_menu_log = [t for t in self._set_menu_log
+                              if now - t < SET_MENU_WINDOW]
+        if len(self._set_menu_log) >= SET_MENU_MAX_IN_WINDOW:
+            return {"ok": False, "error":
+                    "写入过于频繁（%d 分钟内已写 %d 次），为保护固件已暂停，稍后再试"
+                    % (int(SET_MENU_WINDOW // 60), SET_MENU_MAX_IN_WINDOW)}
+
         st = self.read(force=True)
         if st.get("running"):
             return {"ok": False, "error": "设备正在%s，需先结束再改保温参数"
@@ -311,30 +338,86 @@ class Device:
         if target is None:
             return {"ok": False, "error": "没有可用的 cook-data 基底菜谱"}
 
+        # 未指定的参数用设备当前值填充，不能用基底值 —— set-menu 是整包覆盖，
+        # 只写一项时另一项会被基底值冲掉（实测：只关自动保温，保温时长被打回 120）。
+        #
+        # 字段别名（实测）：auto 关闭时，设备可读的「保温时长」回显的是烹饪时长
+        # duration(byte8/9)，不是 cook-data 的 byte17/18。所以 auto 开着时的回读
+        # 才是真实保温时长，先记下来；auto 关着时优先用记住的真实值填充。
+        if st.get("auto_keepwarm") and st.get("kw_time") is not None:
+            self._kw_time_true = st.get("kw_time")
+        if kw_temp is None:
+            kw_temp = st.get("kw_temp")
+        if kw_time is None:
+            if st.get("auto_keepwarm"):
+                kw_time = st.get("kw_time")
+            else:
+                kw_time = (self._kw_time_true if self._kw_time_true is not None
+                           else st.get("kw_time"))
+        if auto is None:
+            auto = st.get("auto_keepwarm")
+
+        # 保温菜单(menu 6)：烹饪时长与保温时长是同一个东西，同步写，
+        # 这样 auto 关闭时回读的 duration 也等于用户设的保温时长。
+        duration = kw_time if (auto is False and target == 6) else None
+
         try:
-            payload = cookdata.build(target, kw_temp=kw_temp, kw_time=kw_time, auto=auto)
+            payload = cookdata.build(target, kw_temp=kw_temp, kw_time=kw_time,
+                                     auto=auto, duration=duration)
         except cookdata.CookDataError as exc:
             return {"ok": False, "error": str(exc)}
 
+        # 本地冷却中就别发了：云端不支持 set-menu，发了只会得到误导性的「被拒绝」
+        if not self.local_available:
+            left = int(self._local_down_until - time.time())
+            return {"ok": False, "error":
+                    "本地通道冷却中（上次通信失败），约 %d 秒后可重试；"
+                    "若持续失败请检查设备网络" % max(left, 1)}
+
+        # 节流：连发 set-menu 会把固件的 action 处理打挂（读正常、action 全超时，只能断电恢复）
+        gap = time.time() - self._last_set_menu
+        if gap < SET_MENU_MIN_GAP:
+            time.sleep(SET_MENU_MIN_GAP - gap)
+        self._last_set_menu = time.time()
+        self._set_menu_log.append(self._last_set_menu)
+        local_was = self.local_available
         ret = self.action(5, 3, [{"piid": 26, "value": "info_%s,bell_00" % payload}])
         if not ret.get("ok"):
+            # 本地可用却回落到云端 = 本地 action 超时（MiioError），固件多半已卡死
+            if local_was and ret.get("channel") == "cloud":
+                self._set_menu_dead_until = time.time() + SET_MENU_DEAD_TIME
+                return {"ok": False, "channel": "cloud", "code": ret.get("code"),
+                        "error": "设备本地控制无响应（疑似固件卡死），已暂停写入 %d 分钟；"
+                                 "持续无响应请断电重启水壶"
+                                 % int(SET_MENU_DEAD_TIME // 60)}
             return {"ok": False, "channel": ret.get("channel"),
                     "code": ret.get("code"),
                     "error": ret.get("error") or "set-menu 被设备拒绝"}
 
-        # 回读校验：确认设备真的解析进了可读字段
-        time.sleep(0.3)
-        after = self.read(force=True)
+        # 回读校验：设备解析 cook-data 是异步的，实测 0.3s 时可能只更新了一半
+        # （温度已变、时长还是旧值），所以轮询到全部一致或超时为止。
         want = {"kw_temp": kw_temp, "kw_time": kw_time, "auto_keepwarm": auto}
+        want = {k: v for k, v in want.items() if v is not None}
+        if auto is False and target != 6:
+            # auto 关闭时回读的保温时长是 duration，保温菜单已同步写所以能对上，
+            # 其他菜单没同步（会改动菜谱烹饪时长），无法校验，跳过这一项。
+            want.pop("kw_time", None)
+        after: dict = {}
+        mismatch: dict = {}
+        for _ in range(8):
+            time.sleep(0.4)
+            after = self.read(force=True)
+            got = {k: after.get(k) for k in want}
+            mismatch = {k: (want[k], got[k]) for k in want if got[k] != want[k]}
+            if not mismatch:
+                break
         got = {k: after.get(k) for k in want}
-        mismatch = {k: (want[k], got[k]) for k in want
-                    if want[k] is not None and got[k] != want[k]}
         return {
             "ok": not mismatch,
             "channel": ret.get("channel"),
             "menu_id": target,
             "menu_name": bases[target].get("name"),
-            "sent": {k: v for k, v in want.items() if v is not None},
+            "sent": want,
             "readback": got,
             "mismatch": mismatch or None,
             "error": ("回读不一致: %s" % mismatch) if mismatch else "",
@@ -379,6 +462,10 @@ class Registry:
             new_ip = row.get("localip") or ""
             new_token = row.get("token") or ""
             if new_ip and new_ip != d.ip:
+                # 云端 localip 有滞后（实测设备已 .111 -> .2.51，云端仍报 .111）。
+                # 本地最近还能读通就别覆盖 —— 覆盖成死 IP 会把可用通道打断。
+                if time.time() - d._last_local_ok < IP_REFRESH_MIN:
+                    continue
                 d.ip = new_ip
                 d.cfg["localip"] = new_ip
                 d._local = None            # 强制按新 IP 重建连接
