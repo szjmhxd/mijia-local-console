@@ -11,3 +11,5 @@ pot_state.json
 # 临时探测输出
 st.json
 state_check.json
+sniff_log.jsonl
+_selftest.pcap

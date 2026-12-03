@@ -125,6 +125,7 @@ function fmtDur(min) {
 
 function homeSub(d) {
   const s = stateOf(d.did);
+  if (s.ts == null) return s.error ? `${ROOM} · 连接异常` : `${ROOM} · 连接中…`;
   if (d.kind === "pot") {
     if (isCooking(s)) return `${ROOM} · ${s.status_text || "烹饪中"}`;
     return `${ROOM} · ${s.status_text || "空闲"}`;
@@ -796,17 +797,43 @@ async function loadEnergy(did) {
 /* ---------------- 数据刷新 ---------------- */
 let refreshing = false;
 async function refresh() {
-  if (refreshing || document.hidden || S.busy) return;   // 乐观更新进行中：不覆盖本地状态
+  if (refreshing || document.hidden || S.busy) return false;   // 乐观更新进行中：不覆盖本地状态
   refreshing = true;
   try {
     const list = await api("/api/state");
     list.forEach((s) => { S.data[s.did] = s; });
     const typing = document.activeElement && document.activeElement.tagName === "INPUT";
     if (!typing && !S.busy) render();
+    return true;
   } catch (e) {
     console.warn(e);
+    return false;
   } finally {
     refreshing = false;
+  }
+}
+
+/* ---------------- 启动加载屏 ---------------- */
+function loadingHtml(msg) {
+  return `
+  <div class="home">
+    <div class="home-inner">
+      <div class="load-wrap">
+        <div class="spin"></div>
+        <div class="load-t">${msg}</div>
+      </div>
+    </div>
+  </div>`;
+}
+
+/** 首次状态拉取：不受 hidden/busy/refreshing 影响，boot 专用 */
+async function firstState() {
+  try {
+    const list = await api("/api/state");
+    list.forEach((s) => { S.data[s.did] = s; });
+    return true;
+  } catch (e) {
+    return false;
   }
 }
 
@@ -823,12 +850,28 @@ function schedulePoll() {
 }
 
 async function boot() {
-  try {
-    S.devices = await api("/api/devices");
-  } catch (e) {
-    el("app").innerHTML = `<div class="page"><div class="wrap"><p>连不上服务：${e.message}</p></div></div>`;
-    return;
+  el("app").innerHTML = loadingHtml("正在连接服务…");
+
+  // 设备列表：拿不到就一直重试，绝不渲染「全部离线」的假状态
+  for (let i = 0; ; i++) {
+    try {
+      S.devices = await api("/api/devices");
+      break;
+    } catch (e) {
+      el("app").innerHTML = loadingHtml(i ? "连不上服务，正在重试…" : "正在连接服务…");
+      await sleep(1500);
+    }
   }
+
+  // 首次状态：拿到真实数据前不进首页
+  el("app").innerHTML = loadingHtml("正在读取设备状态…");
+  for (let i = 0; ; i++) {
+    if (await firstState()) break;
+    el("app").innerHTML = loadingHtml(i ? "设备状态读取失败，正在重试…" : "正在读取设备状态…");
+    await sleep(1500);
+  }
+  S.ready = true;
+  render();
 
   // 版本号 / 家庭列表：失败不阻塞主流程
   api("/api/version").then((r) => {
@@ -842,7 +885,6 @@ async function boot() {
     if (S.route === "home") render();
   }).catch(() => {});
 
-  await refresh();
   render();
   schedulePoll();
 }

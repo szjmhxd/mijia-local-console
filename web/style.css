@@ -337,3 +337,19 @@ button { font-family: inherit; }
   padding: 16px 0 24px; letter-spacing: .4px;
   font-variant-numeric: tabular-nums;
 }
+
+/* ============ 启动加载屏 ============ */
+.load-wrap {
+  min-height: 72vh; display: flex; flex-direction: column;
+  align-items: center; justify-content: center; gap: 15px;
+}
+.load-wrap .spin {
+  width: 34px; height: 34px; border-radius: 50%;
+  border: 3px solid rgba(255,255,255,.5); border-top-color: #fff;
+  animation: load-spin .8s linear infinite;
+}
+.load-wrap .load-t {
+  color: #fff; font-size: 14px; letter-spacing: .5px;
+  text-shadow: 0 1px 6px rgba(24,80,120,.18);
+}
+@keyframes load-spin { to { transform: rotate(360deg); } }
